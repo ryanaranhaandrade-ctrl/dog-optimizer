@@ -1,0 +1,47 @@
+name: Build DogOptimizer.exe
+
+on:
+  push:
+    tags:
+      - "v*"          # ex.: git tag v1.0.0 && git push --tags
+  workflow_dispatch:  # permite rodar manualmente na aba Actions
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Baixar o código
+        uses: actions/checkout@v4
+
+      - name: Instalar Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Instalar dependências
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install psutil pyinstaller
+
+      - name: Gerar o .exe
+        run: |
+          python -m PyInstaller --noconfirm --onefile --windowed `
+            --name "DogOptimizer" `
+            --uac-admin `
+            dog_optimizer.py
+
+      - name: Guardar o .exe como artefato
+        uses: actions/upload-artifact@v4
+        with:
+          name: DogOptimizer
+          path: dist/DogOptimizer.exe
+
+      - name: Publicar na página de releases (somente em tags)
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/DogOptimizer.exe
+          generate_release_notes: true
