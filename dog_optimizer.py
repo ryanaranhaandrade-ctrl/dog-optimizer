@@ -16,6 +16,7 @@ Dependências: customtkinter, psutil
 """
 
 import ctypes
+import json
 import os
 import platform
 import queue
@@ -100,7 +101,31 @@ NAV = [
     ("debloat", "Debloat"),
     ("sistema", "Sistema"),
     ("registro", "Registro"),
+    ("config", "Configurações"),
 ]
+
+
+SETTINGS_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "DogOptimizer")
+SETTINGS_FILE = os.path.join(SETTINGS_DIR, "settings.json")
+DEFAULT_SETTINGS = {"animations": True, "intro": True}
+
+
+def load_settings():
+    try:
+        with open(SETTINGS_FILE, encoding="utf-8") as handle:
+            return {**DEFAULT_SETTINGS, **json.load(handle)}
+    except (OSError, ValueError):
+        return dict(DEFAULT_SETTINGS)
+
+
+def save_settings(data) -> bool:
+    try:
+        os.makedirs(SETTINGS_DIR, exist_ok=True)
+        with open(SETTINGS_FILE, "w", encoding="utf-8") as handle:
+            json.dump(data, handle, indent=2)
+        return True
+    except OSError:
+        return False
 
 
 # ============================================================ utilidades
@@ -439,6 +464,16 @@ class App(ctk.CTk):
         self.configure(fg_color=BG)
 
         self.events = queue.Queue()
+        self.settings = load_settings()
+        self.anim_on = bool(self.settings.get("animations", True))
+        self.current_page = None
+        self.toast_widget = None
+        self.smooth = {}
+        self.intro = None
+        self.intro_active = False
+        self._intro_skip = False
+        self.indicator_y = 0.0
+        self.indicator_target = 0.0
         self.busy = False
         self.action_buttons = []
         self.pages = {}
@@ -479,11 +514,14 @@ class App(ctk.CTk):
         self._page_debloat()
         self._page_system()
         self._page_log()
+        self._page_settings()
         self.show_page("painel")
 
         self.after(60, self._drain)
         self.after(30, self._animate)
         self.after(1000, self._update_stats)
+        self.after(30, self._smooth_tick)
+        self._start_intro()
 
         if IS_WINDOWS and not is_admin():
             self.log("Modo padrão: execute como administrador para liberar encerramento de "
@@ -514,6 +552,10 @@ class App(ctk.CTk):
             btn.pack(fill="x", padx=14, pady=2)
             self.nav[key] = btn
 
+        self.indicator = ctk.CTkFrame(sidebar, width=4, height=22, corner_radius=2,
+                                      fg_color=ACCENT)
+        self.indicator.place(x=6, y=0)
+
         footer = ctk.CTkFrame(sidebar, fg_color="transparent")
         footer.pack(side="bottom", fill="x", padx=20, pady=18)
         admin = is_admin()
@@ -542,12 +584,9 @@ class App(ctk.CTk):
 
         self.content = ctk.CTkFrame(main, fg_color="transparent")
         self.content.pack(fill="both", expand=True, padx=28, pady=(26, 14))
-        self.content.grid_rowconfigure(0, weight=1)
-        self.content.grid_columnconfigure(0, weight=1)
 
     def _new_page(self, key, title, subtitle):
         frame = ctk.CTkFrame(self.content, fg_color="transparent")
-        frame.grid(row=0, column=0, sticky="nsew")
         label(frame, title, 24, TEXT, "bold").pack(anchor="w")
         label(frame, subtitle, 13, MUTED).pack(anchor="w", pady=(2, 18))
         self.pages[key] = frame
@@ -568,8 +607,235 @@ class App(ctk.CTk):
         self.action_buttons.append(btn)
         return btn
 
+    @staticmethod
+    def _ease(t):
+        return 1 - (1 - t) ** 3
+
+    def _transition_to(self, key):
+        new = self.pages[key]
+        old = self.current_page
+        if old is new:
+            return
+        self.current_page = new
+        if old is None or not self.anim_on:
+            if old is not None:
+                old.place_forget()
+            new.place(relx=0, rely=0, relwidth=1, relheight=1)
+            new.tkraise()
+            return
+        new.place(relx=0.06, rely=0, relwidth=1, relheight=1)
+        new.tkraise()
+        self._slide(new, old, 0)
+
+    def _slide(self, new, old, step):
+        steps = 9
+        if step >= steps:
+            new.place(relx=0, rely=0, relwidth=1, relheight=1)
+            if old is not new:
+                old.place_forget()
+            return
+        t = (step + 1) / steps
+        eased = 1 - (1 - t) ** 3
+        new.place(relx=0.06 * (1 - eased), rely=0, relwidth=1, relheight=1)
+        self.after(18, lambda: self._slide(new, old, step + 1))
+
+    def _move_indicator(self, key):
+        self.update_idletasks()
+        btn = self.nav[key]
+        self.indicator_target = btn.winfo_y() + (btn.winfo_height() - 22) / 2
+
+    def _target(self, bar, value):
+        cur, _old = self.smooth.get(bar, (0.0, 0.0))
+        self.smooth[bar] = (cur, value)
+
+    def _smooth_tick(self):
+        for bar, (cur, target) in list(self.smooth.items()):
+            cur = cur + (target - cur) * 0.12 if self.anim_on else target
+            self.smooth[bar] = (cur, target)
+            bar.set(cur)
+        if self.anim_on:
+            self.indicator_y += (self.indicator_target - self.indicator_y) * 0.25
+        else:
+            self.indicator_y = self.indicator_target
+        self.indicator.place(x=6, y=self.indicator_y)
+        self.after(30, self._smooth_tick)
+
+    def _fade(self, a0, a1, ms, done=None):
+        if not self.anim_on:
+            self.attributes("-alpha", a1)
+            if done:
+                done()
+            return
+        steps = max(1, ms // 16)
+
+        def step(i):
+            self.attributes("-alpha", a0 + (a1 - a0) * (i / steps))
+            if i < steps:
+                self.after(16, lambda: step(i + 1))
+            elif done:
+                done()
+
+        step(0)
+
+    def _toast(self, text, color=SUCCESS):
+        if self.toast_widget is not None:
+            self.toast_widget.destroy()
+        box = ctk.CTkFrame(self, fg_color=CARD_HI, corner_radius=12, border_width=1,
+                           border_color=color)
+        row = ctk.CTkFrame(box, fg_color="transparent")
+        row.pack(padx=16, pady=12)
+        ctk.CTkLabel(row, text="●", text_color=color, font=F(12)).pack(side="left")
+        ctk.CTkLabel(row, text=text, text_color=TEXT, font=F(13, "bold")).pack(side="left",
+                                                                             padx=10)
+        self.toast_widget = box
+        self._toast_step(box, 0)
+
+    def _toast_step(self, box, step):
+        if box is not self.toast_widget:
+            return
+        frames_in, hold, frames_out = (12, 140, 12) if self.anim_on else (1, 140, 1)
+        if step < frames_in:
+            t = (step + 1) / frames_in
+            x = 1.06 - 0.32 * (1 - (1 - t) ** 3)
+        elif step < frames_in + hold:
+            x = 0.74
+        elif step < frames_in + hold + frames_out:
+            t = (step - frames_in - hold + 1) / frames_out
+            x = 0.74 + 0.32 * t * t
+        else:
+            box.destroy()
+            self.toast_widget = None
+            return
+        box.place(relx=x, rely=0.93, anchor="se")
+        self.after(16, lambda: self._toast_step(box, step + 1))
+
+    # ------------------------------------------------ tela de entrada
+    def _start_intro(self):
+        if not self.settings.get("intro", True):
+            self.attributes("-alpha", 1.0)
+            return
+        self.attributes("-alpha", 0.0)
+        self.intro_active = True
+        self._intro_skip = False
+        self.intro = ctk.CTkFrame(self, fg_color=BG, corner_radius=0)
+        self.intro.place(relx=0, rely=0, relwidth=1, relheight=1)
+        self.intro.tkraise()
+        self.intro_canvas = tk.Canvas(self.intro, width=180, height=180, bg=BG,
+                                      highlightthickness=0)
+        self.intro_canvas.place(relx=0.5, rely=0.38, anchor="center")
+        self.intro_title = ctk.CTkLabel(self.intro, text="", font=F(34, "bold"),
+                                        text_color=TEXT)
+        self.intro_title.place(relx=0.5, rely=0.58, anchor="center")
+        sub = label(self.intro, "Manutenção e otimização para Windows", 13, MUTED)
+        sub.place(relx=0.5, rely=0.65, anchor="center")
+        self.intro_bar = ctk.CTkProgressBar(self.intro, width=360, height=6, corner_radius=3,
+                                            progress_color=ACCENT, fg_color=CARD_HI)
+        self.intro_bar.place(relx=0.5, rely=0.78, anchor="center")
+        self.intro_bar.set(0)
+        self.intro_stage = label(self.intro, "", 12, MUTED)
+        self.intro_stage.place(relx=0.5, rely=0.84, anchor="center")
+        hint = label(self.intro, "Clique ou pressione Enter para pular", 10, BORDER)
+        hint.place(relx=0.5, rely=0.95, anchor="center")
+        self.bind("<Return>", self._skip_intro)
+        self.bind("<Button-1>", self._skip_intro)
+        self._intro_t0 = time.perf_counter()
+        self._intro_idx = 0
+        self._fade(0.0, 1.0, 300)
+        self.after(16, self._intro_tick)
+
+    def _skip_intro(self, _event=None):
+        if self.intro_active:
+            self._intro_skip = True
+
+    def _intro_tick(self):
+        if not self.intro_active:
+            return
+        t = time.perf_counter() - self._intro_t0
+        if self._intro_skip:
+            t = 99.0
+        steps = [
+            (0.45, "Verificando permissões", is_admin),
+            (1.05, "Carregando monitor do sistema",
+             lambda: psutil.cpu_percent(interval=None) if psutil else None),
+            (1.65, "Lendo configurações do Windows", read_game_mode),
+            (2.25, "Preparando interface", None),
+        ]
+        while self._intro_idx < len(steps) and t >= steps[self._intro_idx][0]:
+            _when, text, check_fn = steps[self._intro_idx]
+            if check_fn:
+                check_fn()
+            self.intro_stage.configure(text=text)
+            self._intro_idx += 1
+
+        radius = 58 * self._ease(min(t / 0.6, 1.0))
+        c = self.intro_canvas
+        c.delete("all")
+        if radius > 1:
+            ring = radius + 14
+            c.create_oval(90 - ring, 90 - ring, 90 + ring, 90 + ring, outline=ACCENT_DK, width=2)
+            c.create_oval(90 - radius, 90 - radius, 90 + radius, 90 + radius, fill=ACCENT,
+                          outline="")
+        if radius > 30:
+            c.create_text(90, 90, text="D", fill="#FFFFFF", font=("Segoe UI", 28, "bold"))
+
+        n = int(len(APP_NAME) * min(max((t - 0.5) / 0.9, 0.0), 1.0))
+        cursor = "|" if n < len(APP_NAME) else ""
+        self.intro_title.configure(text=APP_NAME[:n] + cursor)
+        self.intro_bar.set(min(t / 2.6, 1.0))
+
+        if t >= 3.0:
+            self._finish_intro()
+            return
+        self.after(16, self._intro_tick)
+
+    def _finish_intro(self):
+        self.intro_active = False
+        self.unbind("<Return>")
+        self.unbind("<Button-1>")
+        self._fade(1.0, 0.0, 180, self._drop_intro)
+
+    def _drop_intro(self):
+        if self.intro is not None:
+            self.intro.destroy()
+            self.intro = None
+        self._fade(0.0, 1.0, 260)
+
+    # ------------------------------------------------ configurações
+    def _page_settings(self):
+        f = self._new_page("config", "Configurações", "Preferências do Dog Optimizer")
+        box = card(f)
+        box.pack(fill="x")
+        rows = [
+            ("animations", "Animações", "Transições entre páginas, barras suaves e notificações."),
+            ("intro", "Tela de entrada", "Mostra a animação de abertura ao iniciar o app."),
+        ]
+        for key, title, desc in rows:
+            row = ctk.CTkFrame(box, fg_color="transparent")
+            row.pack(fill="x", padx=22, pady=18)
+            info = ctk.CTkFrame(row, fg_color="transparent")
+            info.pack(side="left")
+            label(info, title, 14, TEXT, "bold").pack(anchor="w")
+            label(info, desc, 12, MUTED).pack(anchor="w")
+            var = tk.BooleanVar(value=bool(self.settings.get(key, True)))
+            ctk.CTkSwitch(row, text="", variable=var, progress_color=ACCENT,
+                          command=lambda k=key, v=var: self._set_setting(k, v.get())).pack(
+                side="right")
+
+    def _set_setting(self, key, value):
+        self.settings[key] = value
+        if key == "animations":
+            self.anim_on = value
+        saved = save_settings(self.settings)
+        note = "" if saved else " (não foi possível salvar)"
+        self.log(f"Configuração '{key}' definida como {'ativada' if value else 'desativada'}{note}")
+        self._toast("Configuração salva")
+
     def show_page(self, key):
-        self.pages[key].tkraise()
+        self._transition_to(key)
+        self._move_indicator(key)
+        self._show_page_data(key)
+
+    def _show_page_data(self, key):
         for k, btn in self.nav.items():
             if k == key:
                 btn.configure(fg_color=CARD_HI, text_color=TEXT)
@@ -669,16 +935,16 @@ class App(ctk.CTk):
             hours, rem = divmod(uptime, 3600)
 
             self.cpu_val.configure(text=f"{cpu:.0f}%")
-            self.cpu_bar.set(cpu / 100)
+            self._target(self.cpu_bar, cpu / 100)
             self.cpu_sub.configure(text=f"{psutil.cpu_count()} núcleos")
             self.ram_val.configure(text=f"{mem.percent:.0f}%")
-            self.ram_bar.set(mem.percent / 100)
+            self._target(self.ram_bar, mem.percent / 100)
             self.ram_sub.configure(text=f"{human_size(mem.used)} em uso")
             self.disk_val.configure(text=f"{disk_pct:.0f}%")
-            self.disk_bar.set(disk_pct / 100)
+            self._target(self.disk_bar, disk_pct / 100)
             self.disk_sub.configure(text=disk_text)
             self.proc_val.configure(text=str(count))
-            self.proc_bar.set(min(count / 400, 1.0))
+            self._target(self.proc_bar, min(count / 400, 1.0))
             self.proc_sub.configure(text=f"ligado há {hours}h {rem // 60}min")
         self.after(1000, self._update_stats)
 
@@ -1134,6 +1400,7 @@ class App(ctk.CTk):
                     for btn in self.action_buttons:
                         btn.configure(state="normal")
                     self.stage_label.configure(text=data[0])
+                    self._toast(data[0])
         except queue.Empty:
             pass
         self.after(60, self._drain)
